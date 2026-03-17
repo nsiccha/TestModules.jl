@@ -52,10 +52,18 @@ are registered; nested testsets, testsets with interpolated names, and
 `@testset for` loops are left as-is (put them inside a registered testset).
 """
 macro testmodule(mod_expr)
-    if !Meta.isexpr(mod_expr, :module)
-        error("@testmodule expects a module definition: @testmodule module Name ... end")
+    if Meta.isexpr(mod_expr, :module)
+        return _testmodule_module(mod_expr)
+    elseif Meta.isexpr(mod_expr, :block)
+        return _testmodule_block(mod_expr)
+    else
+        error("@testmodule expects `module Name ... end` or `begin ... end`")
     end
+end
 
+# Legacy form: @testmodule module Name ... end
+# Emits a module expression (NOT Revise-friendly for included files)
+function _testmodule_module(mod_expr)
     mod_name = mod_expr.args[2]
     body_block = mod_expr.args[3]
 
@@ -64,12 +72,10 @@ macro testmodule(mod_expr)
 
     new_body = Expr(:block)
 
-    # Emit non-test expressions first (using statements, helpers, structs)
     for ex in other_exprs
         push!(new_body.args, ex)
     end
 
-    # Emit test functions
     for (func_name, testset_expr) in test_entries
         push!(new_body.args, :(
             function $(func_name)()
@@ -78,7 +84,6 @@ macro testmodule(mod_expr)
         ))
     end
 
-    # Emit the test infrastructure
     names_expr = Expr(:vect, QuoteNode.(test_names_vec)...)
     push!(new_body.args, quote
         _cache = Dict{Symbol, Tuple{Float64, Any}}()
@@ -114,6 +119,77 @@ macro testmodule(mod_expr)
 
     new_mod = Expr(:module, mod_expr.args[1], mod_name, new_body)
     esc(new_mod)
+end
+
+# New form: @testmodule begin ... end (inside a plain module)
+# Emits individual expressions — Revise-friendly
+function _testmodule_block(body_block)
+    test_entries, other_exprs = _process_testmodule_body(body_block.args)
+
+    result = Expr(:block)
+
+    # Emit non-test expressions (helpers, structs, imports)
+    for ex in other_exprs
+        push!(result.args, ex)
+    end
+
+    # Emit test functions as individual top-level definitions
+    for (func_name, testset_expr) in test_entries
+        push!(result.args, :(
+            function $(func_name)()
+                $(testset_expr)
+            end
+        ))
+    end
+
+    # Emit infrastructure with DYNAMIC test discovery
+    push!(result.args, quote
+        if !@isdefined(_cache)
+            _cache = Dict{Symbol, Tuple{Float64, Any}}()
+        end
+        cache() = _cache
+
+        function test_names()
+            fns = Symbol[]
+            for n in sort!(collect(names(@__MODULE__; all=true)))
+                startswith(string(n), "test_") || continue
+                n === :test_names && continue
+                f = getfield(@__MODULE__, n)
+                isa(f, Function) || continue
+                isempty(methods(f)) && continue
+                push!(fns, n)
+            end
+            fns
+        end
+
+        function run_test!(name::Symbol; seed=42)
+            fn = getfield(@__MODULE__, name)
+            Random.seed!(seed)
+            result = fn()
+            _cache[name] = (time(), result)
+            result
+        end
+
+        function run_tests!(names; seed=42)
+            results = Dict{Symbol, Any}()
+            for n in names
+                results[n] = run_test!(n; seed)
+            end
+            results
+        end
+
+        function run_all!(; seed=42)
+            run_tests!(test_names(); seed)
+        end
+
+        cached(name::Symbol) = get(_cache, name, nothing)
+
+        function clear_cache!()
+            empty!(_cache)
+        end
+    end)
+
+    esc(result)
 end
 
 """
