@@ -12,7 +12,6 @@ for name in names(Test)
 end
 
 export @testset, runtests!, defer!, undefer!, is_deferred
-export test_names, run_test!, run_all!, run_tests!, cached, clear_cache!, cache
 
 # --- Deferred mode ---
 
@@ -103,6 +102,17 @@ names are additionally wrapped as individually re-runnable functions (`test_name
 Nested testsets, `@testset for`, and testsets with interpolated names are
 passed through to `Test.@testset` unchanged.
 """
+_is_testset_ref(x) = x === Symbol("@testset") || x === GlobalRef(@__MODULE__, Symbol("@testset"))
+
+# Rewrite nested @testset calls to Test.@testset in the body AST
+_demote_nested_testsets(x) = x
+function _demote_nested_testsets(ex::Expr)
+    if Meta.isexpr(ex, :macrocall) && _is_testset_ref(ex.args[1])
+        return Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), ex.args[2:end]...)
+    end
+    Expr(ex.head, map(_demote_nested_testsets, ex.args)...)
+end
+
 macro testset(args...)
     # Only wrap top-level testsets with literal string names
     # @testset "name" begin ... end  →  args = ("name", :(begin...end))
@@ -110,20 +120,11 @@ macro testset(args...)
     if length(args) >= 2 && args[1] isa String && Meta.isexpr(args[end], :block)
         name_str = args[1]
         func_name = _sanitize_name(name_str)
+        # Rewrite nested @testset → Test.@testset so they don't get function-wrapped
+        rewritten_args = map(_demote_nested_testsets, args)
         # Build the Test.@testset call
-        testset_call = Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), __source__, args...)
+        testset_call = Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), __source__, rewritten_args...)
         return esc(quote
-            # Always emit infrastructure on first @testset
-            if !@isdefined(_testmodules_initialized)
-                _testmodules_initialized = true
-                test_names() = $TestModules.test_names(@__MODULE__)
-                run_test!(name::Symbol; seed=42) = $TestModules.run_test!(@__MODULE__, name; seed)
-                run_tests!(names; seed=42) = $TestModules.run_tests!(@__MODULE__, names; seed)
-                run_all!(; seed=42) = $TestModules.run_all!(@__MODULE__; seed)
-                cached(name::Symbol) = $TestModules.cached(@__MODULE__, name)
-                clear_cache!() = $TestModules.clear_cache!(@__MODULE__)
-                cache() = $TestModules._ensure_registry(@__MODULE__)
-            end
             # Always define the function (so Revise can update it)
             function $func_name()
                 $testset_call
