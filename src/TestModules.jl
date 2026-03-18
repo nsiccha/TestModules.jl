@@ -12,7 +12,7 @@ for name in names(Test)
 end
 
 export @testset, runtests!, defer!, undefer!, is_deferred
-export test_names, run_test!, run_all!, run_tests!
+export test_names, run_test!, run_all!, run_tests!, cached, clear_cache!, cache
 
 # --- Deferred mode ---
 
@@ -64,6 +64,7 @@ function run_all!(mod::Module; seed=42)
 end
 
 cached(mod::Module, name::Symbol) = get(_ensure_registry(mod), name, nothing)
+cache(mod::Module) = _ensure_registry(mod)
 
 function clear_cache!(mod::Module)
     empty!(_ensure_registry(mod))
