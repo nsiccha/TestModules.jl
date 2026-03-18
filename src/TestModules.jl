@@ -1,211 +1,88 @@
 module TestModules
 
-using Test
+import Test
 using Random
 
-export @testmodule, runtests!
-
-"""
-    @testmodule module Name ... end
-
-Define a test module where top-level `@testset "name" begin ... end` blocks are
-automatically wrapped into individually runnable functions.
-
-Generates the standard test module interface:
-- `test_names()` — ordered list of test function names (as Symbols)
-- `run_test!(name; seed=42)` — run a single test, cache the result
-- `run_all!(; seed=42)` — run all tests
-- `cache()` — the result cache `Dict{Symbol, Tuple{Float64, Any}}`
-- `cached(name)` — get cached result or `nothing`
-- `clear_cache!()` — empty the cache
-
-## Example
-
-```julia
-using TestModules
-
-@testmodule module MyTests
-using Test
-
-@testset "arithmetic" begin
-    @test 1 + 1 == 2
+# Re-export everything from Test except @testset (which we replace)
+for name in names(Test)
+    name === :Test && continue
+    name === Symbol("@testset") && continue
+    @eval using Test: $name
+    @eval export $name
 end
 
-@testset "strings" begin
-    @test uppercase("hi") == "HI"
-end
-end
+export @testset, runtests!, defer!, undefer!, is_deferred
+export test_names, run_test!, run_all!, run_tests!
 
-# Run individually:
-MyTests.run_test!(:test_arithmetic)
+# --- Deferred mode ---
 
-# Run all:
-MyTests.run_all!()
+_deferred = Ref(false)
+defer!() = (_deferred[] = true)
+undefer!() = (_deferred[] = false)
+is_deferred() = _deferred[]
 
-# Or use runtests! for CI:
-runtests!(MyTests)
-```
+# --- Per-module test registry ---
 
-Non-testset code (helper functions, imports, struct definitions) is preserved
-at module level. Only top-level `@testset "literal name" begin ... end` blocks
-are registered; nested testsets, testsets with interpolated names, and
-`@testset for` loops are left as-is (put them inside a registered testset).
-"""
-macro testmodule(mod_expr)
-    if Meta.isexpr(mod_expr, :module)
-        return _testmodule_module(mod_expr)
-    elseif Meta.isexpr(mod_expr, :block)
-        return _testmodule_block(mod_expr)
-    else
-        error("@testmodule expects `module Name ... end` or `begin ... end`")
-    end
+_registries = Dict{Module, Dict{Symbol, Tuple{Float64, Any}}}()
+
+function _ensure_registry(mod::Module)
+    get!(() -> Dict{Symbol, Tuple{Float64, Any}}(), _registries, mod)
 end
 
-# Legacy form: @testmodule module Name ... end
-# Emits a module expression (NOT Revise-friendly for included files)
-function _testmodule_module(mod_expr)
-    mod_name = mod_expr.args[2]
-    body_block = mod_expr.args[3]
-
-    test_entries, other_exprs = _process_testmodule_body(body_block.args)
-    test_names_vec = [p.first for p in test_entries]
-
-    new_body = Expr(:block)
-
-    for ex in other_exprs
-        push!(new_body.args, ex)
+function test_names(mod::Module)
+    fns = Symbol[]
+    for n in sort!(collect(names(mod; all=true)))
+        startswith(string(n), "test_") || continue
+        n === :test_names && continue
+        f = getfield(mod, n)
+        isa(f, Function) || continue
+        isempty(methods(f)) && continue
+        push!(fns, n)
     end
-
-    for (func_name, testset_expr) in test_entries
-        push!(new_body.args, :(
-            function $(func_name)()
-                $(testset_expr)
-            end
-        ))
-    end
-
-    names_expr = Expr(:vect, QuoteNode.(test_names_vec)...)
-    push!(new_body.args, quote
-        _cache = Dict{Symbol, Tuple{Float64, Any}}()
-        cache() = _cache
-        test_names() = $(names_expr)
-
-        function run_test!(name::Symbol; seed=42)
-            fn = getfield(@__MODULE__, name)
-            Random.seed!(seed)
-            result = fn()
-            _cache[name] = (time(), result)
-            result
-        end
-
-        function run_tests!(names; seed=42)
-            results = Dict{Symbol, Any}()
-            for n in names
-                results[n] = run_test!(n; seed)
-            end
-            results
-        end
-
-        function run_all!(; seed=42)
-            run_tests!(test_names(); seed)
-        end
-
-        cached(name::Symbol) = get(_cache, name, nothing)
-
-        function clear_cache!()
-            empty!(_cache)
-        end
-    end)
-
-    new_mod = Expr(:module, mod_expr.args[1], mod_name, new_body)
-    esc(new_mod)
+    fns
 end
 
-# New form: @testmodule begin ... end (inside a plain module)
-# Emits individual expressions — Revise-friendly
-function _testmodule_block(body_block)
-    test_entries, other_exprs = _process_testmodule_body(body_block.args)
+function run_test!(mod::Module, name::Symbol; seed=42)
+    fn = getfield(mod, name)
+    Random.seed!(seed)
+    cache = _ensure_registry(mod)
+    result = fn()
+    cache[name] = (time(), result)
+    result
+end
 
-    result = Expr(:block)
-
-    # Emit non-test expressions (helpers, structs, imports)
-    for ex in other_exprs
-        push!(result.args, ex)
+function run_tests!(mod::Module, test_names; seed=42)
+    results = Dict{Symbol, Any}()
+    for n in test_names
+        results[n] = run_test!(mod, n; seed)
     end
+    results
+end
 
-    # Emit test functions as individual top-level definitions
-    for (func_name, testset_expr) in test_entries
-        push!(result.args, :(
-            function $(func_name)()
-                $(testset_expr)
-            end
-        ))
-    end
+function run_all!(mod::Module; seed=42)
+    run_tests!(mod, test_names(mod); seed)
+end
 
-    # Emit infrastructure with DYNAMIC test discovery
-    push!(result.args, quote
-        if !@isdefined(_cache)
-            _cache = Dict{Symbol, Tuple{Float64, Any}}()
-        end
-        cache() = _cache
+cached(mod::Module, name::Symbol) = get(_ensure_registry(mod), name, nothing)
 
-        function test_names()
-            fns = Symbol[]
-            for n in sort!(collect(names(@__MODULE__; all=true)))
-                startswith(string(n), "test_") || continue
-                n === :test_names && continue
-                f = getfield(@__MODULE__, n)
-                isa(f, Function) || continue
-                isempty(methods(f)) && continue
-                push!(fns, n)
-            end
-            fns
-        end
-
-        function run_test!(name::Symbol; seed=42)
-            fn = getfield(@__MODULE__, name)
-            Random.seed!(seed)
-            result = fn()
-            _cache[name] = (time(), result)
-            result
-        end
-
-        function run_tests!(names; seed=42)
-            results = Dict{Symbol, Any}()
-            for n in names
-                results[n] = run_test!(n; seed)
-            end
-            results
-        end
-
-        function run_all!(; seed=42)
-            run_tests!(test_names(); seed)
-        end
-
-        cached(name::Symbol) = get(_cache, name, nothing)
-
-        function clear_cache!()
-            empty!(_cache)
-        end
-    end)
-
-    esc(result)
+function clear_cache!(mod::Module)
+    empty!(_ensure_registry(mod))
 end
 
 """
     runtests!(mod; seed=42)
 
-Run all tests in a `@testmodule` module, wrapped in a top-level `@testset`.
+Run all tests in a module, wrapped in a top-level `@testset`.
 Intended for CI (`runtests.jl`).
 """
-function runtests!(mod; seed=42)
+function runtests!(mod::Module; seed=42)
     name = string(nameof(mod))
-    @testset "$name" begin
-        mod.run_all!(; seed)
+    Test.@testset "$name" begin
+        run_all!(mod; seed)
     end
 end
 
-# --- Internal helpers ---
+# --- @testset macro (shadows Test.@testset) ---
 
 function _sanitize_name(name::String)
     s = replace(lowercase(name), r"[^a-z0-9]+" => "_")
@@ -213,34 +90,52 @@ function _sanitize_name(name::String)
     Symbol("test_" * s)
 end
 
-function _is_toplevel_testset(ex)
-    Meta.isexpr(ex, :macrocall) && length(ex.args) >= 4 &&
-        ex.args[1] == Symbol("@testset") &&
-        ex.args[3] isa String &&
-        Meta.isexpr(ex.args[4], :block)
-end
+"""
+    @testset "name" begin ... end
 
-function _process_testmodule_body(body)
-    test_entries = Pair{Symbol, Expr}[]
-    other_exprs = Expr[]
-    seen_names = Set{Symbol}()
+Drop-in replacement for `Test.@testset`. Top-level testsets with string literal
+names are additionally wrapped as individually re-runnable functions (`test_name()`).
 
-    for ex in body
-        ex isa LineNumberNode && continue
-        if _is_toplevel_testset(ex)
-            name_str = ex.args[3]
-            func_name = _sanitize_name(name_str)
-            if func_name in seen_names
-                error("@testmodule: duplicate test name after sanitization: $func_name (from \"$name_str\")")
+- **Normal mode**: registers + runs immediately (identical to `Test.@testset`)
+- **After `defer!()`**: registers only (for web apps that include test files)
+
+Nested testsets, `@testset for`, and testsets with interpolated names are
+passed through to `Test.@testset` unchanged.
+"""
+macro testset(args...)
+    # Only wrap top-level testsets with literal string names
+    # @testset "name" begin ... end  →  args = ("name", :(begin...end))
+    # @testset "name" key=val begin ... end  →  also handled
+    if length(args) >= 2 && args[1] isa String && Meta.isexpr(args[end], :block)
+        name_str = args[1]
+        func_name = _sanitize_name(name_str)
+        # Build the Test.@testset call
+        testset_call = Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), __source__, args...)
+        return esc(quote
+            # Always emit infrastructure on first @testset
+            if !@isdefined(_testmodules_initialized)
+                _testmodules_initialized = true
+                test_names() = $TestModules.test_names(@__MODULE__)
+                run_test!(name::Symbol; seed=42) = $TestModules.run_test!(@__MODULE__, name; seed)
+                run_tests!(names; seed=42) = $TestModules.run_tests!(@__MODULE__, names; seed)
+                run_all!(; seed=42) = $TestModules.run_all!(@__MODULE__; seed)
+                cached(name::Symbol) = $TestModules.cached(@__MODULE__, name)
+                clear_cache!() = $TestModules.clear_cache!(@__MODULE__)
+                cache() = $TestModules._ensure_registry(@__MODULE__)
             end
-            push!(seen_names, func_name)
-            push!(test_entries, func_name => ex)
-        else
-            push!(other_exprs, ex)
-        end
+            # Always define the function (so Revise can update it)
+            function $func_name()
+                $testset_call
+            end
+            # Only run immediately if not deferred
+            if !$TestModules.is_deferred()
+                $func_name()
+            end
+        end)
+    else
+        # Delegate to Test.@testset for everything else (@testset for, interpolated names, etc.)
+        return esc(Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), __source__, args...))
     end
-
-    test_entries, other_exprs
 end
 
 end # module TestModules
