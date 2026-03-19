@@ -16,8 +16,14 @@ export @testset, runtests!, defer!, undefer!, is_deferred
 # --- Deferred mode ---
 
 _deferred = Ref(false)
+
+"""Enable deferred mode: top-level `@testset` blocks register functions but don't run."""
 defer!() = (_deferred[] = true)
+
+"""Disable deferred mode: subsequent `@testset` blocks run immediately on definition."""
 undefer!() = (_deferred[] = false)
+
+"""Return `true` if deferred mode is active."""
 is_deferred() = _deferred[]
 
 # --- Per-module test registry ---
@@ -28,6 +34,7 @@ function _ensure_registry(mod::Module)
     get!(() -> Dict{Symbol, Tuple{Float64, Any}}(), _registries, mod)
 end
 
+"""Return a sorted list of `test_*` function names defined in `mod`."""
 function test_names(mod::Module)
     fns = Symbol[]
     for n in sort!(collect(names(mod; all=true)))
@@ -41,6 +48,7 @@ function test_names(mod::Module)
     fns
 end
 
+"""Run a single `test_*` function by name, seed the RNG, and cache the result. Returns the test result."""
 function run_test!(mod::Module, name::Symbol; seed=42)
     fn = getfield(mod, name)
     Random.seed!(seed)
@@ -50,6 +58,7 @@ function run_test!(mod::Module, name::Symbol; seed=42)
     result
 end
 
+"""Run multiple test functions by name, returning a `Dict{Symbol, Any}` of results."""
 function run_tests!(mod::Module, test_names; seed=42)
     results = Dict{Symbol, Any}()
     for n in test_names
@@ -58,13 +67,18 @@ function run_tests!(mod::Module, test_names; seed=42)
     results
 end
 
+"""Run all `test_*` functions in `mod`, returning a `Dict{Symbol, Any}` of results."""
 function run_all!(mod::Module; seed=42)
     run_tests!(mod, test_names(mod); seed)
 end
 
+"""Get the cached `(timestamp, result)` tuple for a test, or `nothing` if not cached."""
 cached(mod::Module, name::Symbol) = get(_ensure_registry(mod), name, nothing)
+
+"""Get the full test result cache dict for `mod`."""
 cache(mod::Module) = _ensure_registry(mod)
 
+"""Clear all cached test results for `mod`."""
 function clear_cache!(mod::Module)
     empty!(_ensure_registry(mod))
 end
