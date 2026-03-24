@@ -11,20 +11,8 @@ for name in names(Test)
     @eval export $name
 end
 
-export @testset, runtests!, defer!, undefer!, is_deferred
-
-# --- Deferred mode ---
-
-_deferred = Ref(false)
-
-"""Enable deferred mode: top-level `@testset` blocks register functions but don't run."""
-defer!() = (_deferred[] = true)
-
-"""Disable deferred mode: subsequent `@testset` blocks run immediately on definition."""
-undefer!() = (_deferred[] = false)
-
-"""Return `true` if deferred mode is active."""
-is_deferred() = _deferred[]
+export @testset, runtests!
+export test_names, run_test!, run_all!, run_tests!, cached, clear_cache!, cache
 
 # --- Per-module test registry ---
 
@@ -108,10 +96,11 @@ end
     @testset "name" begin ... end
 
 Drop-in replacement for `Test.@testset`. Top-level testsets with string literal
-names are additionally wrapped as individually re-runnable functions (`test_name()`).
+names are wrapped as individually callable functions (`test_name()`), but never
+auto-run. Use `run_test!`, `run_all!`, or `runtests!` to execute them.
 
-- **Normal mode**: registers + runs immediately (identical to `Test.@testset`)
-- **After `defer!()`**: registers only (for web apps that include test files)
+This is Revise-friendly: when a test body changes, Revise redefines the function
+without triggering execution.
 
 Nested testsets, `@testset for`, and testsets with interpolated names are
 passed through to `Test.@testset` unchanged.
@@ -139,13 +128,8 @@ macro testset(args...)
         # Build the Test.@testset call
         testset_call = Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), __source__, rewritten_args...)
         return esc(quote
-            # Always define the function (so Revise can update it)
             function $func_name()
                 $testset_call
-            end
-            # Only run immediately if not deferred
-            if !$TestModules.is_deferred()
-                $func_name()
             end
         end)
     else
