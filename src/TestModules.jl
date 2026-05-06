@@ -16,6 +16,12 @@ export test_names, run_test!, run_all!, run_tests!, cached, clear_cache!, cache
 
 # --- Per-module test registry ---
 
+_is_function(::Function) = true
+_is_function(_) = false
+
+_is_string(::String) = true
+_is_string(_) = false
+
 _registries = Dict{Module, Dict{Symbol, Tuple{Float64, Any}}}()
 
 function _ensure_registry(mod::Module)
@@ -29,7 +35,7 @@ function test_names(mod::Module)
         startswith(string(n), "test_") || continue
         n === :test_names && continue
         f = getfield(mod, n)
-        isa(f, Function) || continue
+        _is_function(f) || continue
         isempty(methods(f)) && continue
         push!(fns, n)
     end
@@ -120,7 +126,7 @@ macro testset(args...)
     # Only wrap top-level testsets with literal string names
     # @testset "name" begin ... end  →  args = ("name", :(begin...end))
     # @testset "name" key=val begin ... end  →  also handled
-    if length(args) >= 2 && args[1] isa String && Meta.isexpr(args[end], :block)
+    if length(args) >= 2 && _is_string(args[1]) && Meta.isexpr(args[end], :block)
         name_str = args[1]
         func_name = _sanitize_name(name_str)
         # Rewrite nested @testset → Test.@testset so they don't get function-wrapped
