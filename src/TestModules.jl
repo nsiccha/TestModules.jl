@@ -16,11 +16,11 @@ export test_names, run_test!, run_all!, run_tests!, cached, clear_cache!, cache
 
 # --- Per-module test registry ---
 
-_is_function(::Function) = true
-_is_function(_) = false
-
-_is_string(::String) = true
-_is_string(_) = false
+# Whether a binding picked out of `names(mod; all=true)` is a runnable test
+# function. Dispatched on Function vs anything else so we don't accidentally
+# call `methods` on non-callables.
+_is_runnable_test(f::Function) = !isempty(methods(f))
+_is_runnable_test(_) = false
 
 _registries = Dict{Module, Dict{Symbol, Tuple{Float64, Any}}}()
 
@@ -34,9 +34,7 @@ function test_names(mod::Module)
     for n in sort!(collect(names(mod; all=true)))
         startswith(string(n), "test_") || continue
         n === :test_names && continue
-        f = getfield(mod, n)
-        _is_function(f) || continue
-        isempty(methods(f)) && continue
+        _is_runnable_test(getfield(mod, n)) || continue
         push!(fns, n)
     end
     fns
@@ -122,26 +120,36 @@ function _demote_nested_testsets(ex::Expr)
     Expr(ex.head, map(_demote_nested_testsets, ex.args)...)
 end
 
-macro testset(args...)
-    # Only wrap top-level testsets with literal string names
-    # @testset "name" begin ... end  →  args = ("name", :(begin...end))
-    # @testset "name" key=val begin ... end  →  also handled
-    if length(args) >= 2 && _is_string(args[1]) && Meta.isexpr(args[end], :block)
-        name_str = args[1]
-        func_name = _sanitize_name(name_str)
-        # Rewrite nested @testset → Test.@testset so they don't get function-wrapped
-        rewritten_args = map(_demote_nested_testsets, args)
-        # Build the Test.@testset call
-        testset_call = Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), __source__, rewritten_args...)
-        return esc(quote
-            function $func_name()
-                $testset_call
-            end
-        end)
-    else
-        # Delegate to Test.@testset for everything else (@testset for, interpolated names, etc.)
-        return esc(Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), __source__, args...))
+# Pass-through to Test.@testset for everything we don't want to wrap as a
+# named function (interpolated names, @testset for, …).
+_testset_passthrough(args, __source__) =
+    Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), __source__, args...)
+
+# Top-level testset rewrite — dispatched on the type of the first arg. Only
+# literal-String-named testsets whose final argument is a `:block` get wrapped
+# as a callable `function $func_name() ... end`; everything else passes through.
+_testset_expand(name::String, args, __source__) =
+    Meta.isexpr(args[end], :block) ? _testset_wrap(name, args, __source__) :
+                                     _testset_passthrough(args, __source__)
+_testset_expand(_, args, __source__) = _testset_passthrough(args, __source__)
+
+_testset_wrap(name::String, args, __source__) = begin
+    func_name = _sanitize_name(name)
+    rewritten_args = map(_demote_nested_testsets, args)
+    testset_call = Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), __source__, rewritten_args...)
+    quote
+        function $func_name()
+            $testset_call
+        end
     end
+end
+
+macro testset(args...)
+    # @testset "name" begin ... end  →  wraps as function test_name()
+    # @testset "name" key=val begin ... end  →  also handled
+    # everything else → passes through to Test.@testset
+    isempty(args) && return esc(_testset_passthrough(args, __source__))
+    esc(_testset_expand(args[1], args, __source__))
 end
 
 end # module TestModules
